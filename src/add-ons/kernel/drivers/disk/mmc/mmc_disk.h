@@ -27,7 +27,7 @@ enum MMCDiskFlags {
 
 
 // This is the device info structure, allocated once per device
-typedef struct {
+struct mmc_disk_driver_info {
 	device_node* node;
 	device_node* parent;
 	void* parentCookie;
@@ -61,7 +61,7 @@ typedef struct {
 		return (off_t)geometry.bytes_per_sector * geometry.sectors_per_track
 			* geometry.cylinder_count * geometry.head_count;
 	}
-} mmc_disk_driver_info;
+};
 
 
 // This is allocated once per open() call on the device (there can be multiple

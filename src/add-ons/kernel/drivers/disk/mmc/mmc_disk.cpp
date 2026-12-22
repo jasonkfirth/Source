@@ -91,8 +91,10 @@ struct mmc_disk_csd {
 
 // EXT_CSD byte offsets, JEDEC 84-B51 section 7.4
 enum {
+	kExtCsdCommandQueueMode = 15,
 	kExtCsdFlushCache = 32,
 	kExtCsdCacheControl = 33,
+	kExtCsdDataSectorSize = 61,
 	kExtCsdPartitionConfig = 179,
 	kExtCsdBusWidth = 183,
 	kExtCsdHsTiming = 185,
@@ -115,6 +117,22 @@ ext_csd_sector_count(const uint8* extCsd)
 		| ((uint32)extCsd[kExtCsdSecCount + 1] << 8)
 		| ((uint32)extCsd[kExtCsdSecCount + 2] << 16)
 		| ((uint32)extCsd[kExtCsdSecCount + 3] << 24);
+}
+
+
+// SEC_COUNT describes the user area even when the boot partition or
+// another hardware partition is active. Ordinary block commands require
+// that area, 512-byte sectors and the legacy (unqueued) command protocol.
+// Ignore reserved bytes on revisions predating the respective features.
+static bool
+ext_csd_user_area_supported(const uint8* extCsd)
+{
+	uint8 revision = extCsd[kExtCsdRevision];
+	if (revision >= 3 && (extCsd[kExtCsdPartitionConfig] & 7) != 0)
+		return false;
+	if (revision >= 6 && extCsd[kExtCsdDataSectorSize] != 0)
+		return false;
+	return revision < 8 || (extCsd[kExtCsdCommandQueueMode] & 1) == 0;
 }
 
 
@@ -262,6 +280,9 @@ mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
 	if (check == NULL)
 		return B_NO_MEMORY;
 
+	// A legacy card may reject CMD8 altogether. Once it returns data,
+	// an invalid or inconsistent reply must never enable CSD fallback.
+	bool received = false;
 	status_t error = B_ERROR;
 	for (int attempt = 0; attempt < 5; attempt++) {
 		if (attempt > 0)
@@ -270,6 +291,7 @@ mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
 		error = mmc_disk_read_ext_csd(info, extCsd);
 		if (error != B_OK)
 			continue;
+		received = true;
 		error = mmc_disk_read_ext_csd(info, check);
 		if (error != B_OK)
 			continue;
@@ -281,7 +303,9 @@ mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
 			&& extCsd[kExtCsdRevision] <= 8
 			&& (!largerThan2GB
 				|| (uint64)sectors * kBlockSize > 2LL * 1024 * 1024 * 1024);
-		if (plausible && ext_csd_same_device(extCsd, check)) {
+		if (plausible && ext_csd_same_device(extCsd, check)
+			&& ext_csd_user_area_supported(extCsd)
+			&& ext_csd_user_area_supported(check)) {
 			free(check);
 			return B_OK;
 		}
@@ -291,11 +315,10 @@ mmc_disk_read_ext_csd_checked(mmc_disk_driver_info* info, uint8* extCsd,
 			sectors, ext_csd_sector_count(check), extCsd[kExtCsdRevision],
 			check[kExtCsdRevision], extCsd[kExtCsdStructure],
 			check[kExtCsdStructure]);
-		error = B_IO_ERROR;
 	}
 
 	free(check);
-	return error;
+	return received ? B_BAD_DATA : error;
 }
 
 
@@ -397,7 +420,8 @@ mmc_disk_select_bus_width(mmc_disk_driver_info* info, const uint8* extCsd)
 
 		memset(check, 0, kExtCsdSize);
 		status_t error = mmc_disk_read_ext_csd(info, check);
-		if (error == B_OK && ext_csd_same_device(extCsd, check)) {
+		if (error == B_OK && ext_csd_same_device(extCsd, check)
+			&& ext_csd_user_area_supported(check)) {
 			info->busWidth = width;
 			TRACE("%d-bit bus verified (EXT_CSD[183] now %u)\n",
 				width, check[kExtCsdBusWidth]);
@@ -427,15 +451,17 @@ mmc_disk_select_bus_width(mmc_disk_driver_info* info, const uint8* extCsd)
 	each journal write and the kernel after syncing a volume, including at
 	shutdown), when the device is closed, and when the driver goes away.
 */
-static void
-mmc_disk_setup_cache(mmc_disk_driver_info* info, const uint8* extCsd)
+static status_t
+mmc_disk_setup_cache(mmc_disk_driver_info* info, const uint8* extCsd,
+	uint8* check)
 {
 	const uint32 cacheSize = (uint32)extCsd[kExtCsdCacheSize]
 		| ((uint32)extCsd[kExtCsdCacheSize + 1] << 8)
 		| ((uint32)extCsd[kExtCsdCacheSize + 2] << 16)
 		| ((uint32)extCsd[kExtCsdCacheSize + 3] << 24);
 	const bool supported = extCsd[kExtCsdRevision] >= 6 && cacheSize > 0;
-	bool enabled = (extCsd[kExtCsdCacheControl] & 1) != 0;
+	bool enabled = extCsd[kExtCsdRevision] >= 6
+		&& (extCsd[kExtCsdCacheControl] & 1) != 0;
 	const char* note = "";
 
 	if (!supported) {
@@ -444,14 +470,19 @@ mmc_disk_setup_cache(mmc_disk_driver_info* info, const uint8* extCsd)
 		note = " (read-only, left as the firmware set it)";
 	} else if (info->wantCache != enabled) {
 		// Turning the cache off also flushes it
-		if (mmc_disk_switch(info, kExtCsdCacheControl,
-				info->wantCache ? 1 : 0) == B_OK) {
-			uint8* check = (uint8*)malloc(kExtCsdSize);
-			if (check != NULL && mmc_disk_read_ext_csd(info, check) == B_OK)
-				enabled = (check[kExtCsdCacheControl] & 1) != 0;
-			else
-				enabled = info->wantCache;
-			free(check);
+		// Even a timed-out SWITCH may have reached the device. Never infer
+		// whether future writes need flushing from the requested setting.
+		mmc_disk_switch(info, kExtCsdCacheControl, info->wantCache ? 1 : 0);
+		for (int i = 0; i < 2; i++) {
+			if (mmc_disk_read_ext_csd(info, check) != B_OK
+				|| !ext_csd_same_device(extCsd, check)
+				|| !ext_csd_user_area_supported(check)) {
+				return B_IO_ERROR;
+			}
+			bool current = (check[kExtCsdCacheControl] & 1) != 0;
+			if (i != 0 && current != enabled)
+				return B_IO_ERROR;
+			enabled = current;
 		}
 		if (enabled != info->wantCache)
 			note = " (COULD NOT BE CHANGED)";
@@ -464,6 +495,7 @@ mmc_disk_setup_cache(mmc_disk_driver_info* info, const uint8* extCsd)
 	TRACE_ALWAYS("write cache: %" B_PRIu32 " KiB, %s%s\n", cacheSize,
 		enabled ? "on (flushed on request, on close and on shutdown)"
 			: "off (writes are on flash when they complete)", note);
+	return B_OK;
 }
 
 
@@ -494,7 +526,15 @@ mmc_disk_transfers_work(mmc_disk_driver_info* info, const uint8* extCsd,
 	for (int i = 0; i < 3; i++) {
 		memset(check, 0, kExtCsdSize);
 		if (mmc_disk_read_ext_csd(info, check) != B_OK
-			|| !ext_csd_same_device(extCsd, check)) {
+			|| !ext_csd_same_device(extCsd, check)
+			|| !ext_csd_user_area_supported(check)) {
+			return false;
+		}
+
+		// Timing and bus width changes must leave CACHE_CTRL alone.
+		// A single false "off" here could suppress later flushes.
+		if (extCsd[kExtCsdRevision] >= 6
+			&& ((extCsd[kExtCsdCacheControl] ^ check[kExtCsdCacheControl]) & 1) != 0) {
 			return false;
 		}
 	}
@@ -781,24 +821,49 @@ mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 			sectorCount * kBlockSize / (1024 * 1024),
 			extCsd[kExtCsdBusWidth], extCsd[kExtCsdHsTiming],
 			extCsd[kExtCsdBootSizeMult] * 128, extCsd[kExtCsdPartitionConfig]);
-	} else
-		ERROR("reading EXT_CSD failed: %s\n", strerror(error));
+	} else {
+		// MMC SPEC_VERS (CSD bits 125:122) below 4 predates EXT_CSD.
+		// Only those legacy cards can safely use CSD alone. In particular,
+		// never treat a rejected partition as a small user area.
+		uint8 version = (csd.bits[1] >> 50) & 0xf;
+		if (largerThan2GB || version >= 4 || error == B_NO_MEMORY
+			|| error == B_BAD_DATA) {
+			ERROR("no usable EXT_CSD: %s\n", strerror(error));
+			free(extCsd);
+			return error;
+		}
+		info->busWidth = 1;
+	}
 
 	if (sectorCount == 0) {
-		// Devices up to 2GB have no SEC_COUNT, their size is in the CSD
 		sectorCount = csd.mmc_capacity() / kBlockSize;
-		TRACE("using the size from the CSD: %" B_PRIu64 " sectors%s\n",
-			sectorCount,
-			error != B_OK ? " (probably wrong, EXT_CSD could not be read)" : "");
+		if (sectorCount == 0
+			|| sectorCount > 2ULL * 1024 * 1024 * 1024 / kBlockSize) {
+			free(extCsd);
+			return B_BAD_DATA;
+		}
 	}
 
 	if (error == B_OK) {
 		mmc_disk_select_bus_width(info, extCsd);
 		mmc_disk_select_speed(info, extCsd);
-		mmc_disk_setup_cache(info, extCsd);
-	} else
-		info->busWidth = 1;
 
+		// A failed speed trial can also fail to return to legacy timing.
+		// Verify the final state even when all faster modes were rejected.
+		uint8* check = static_cast<uint8*>(malloc(kExtCsdSize));
+		if (check == NULL) {
+			free(extCsd);
+			return B_NO_MEMORY;
+		}
+		bool valid = mmc_disk_transfers_work(info, extCsd, check);
+		if (valid)
+			valid = mmc_disk_setup_cache(info, check, extCsd) == B_OK;
+		free(check);
+		if (!valid) {
+			free(extCsd);
+			return B_IO_ERROR;
+		}
+	}
 	free(extCsd);
 
 	geometry->bytes_per_sector = kBlockSize;
