@@ -898,20 +898,19 @@ cd_set_capacity(cd_driver_info* info, uint64 capacity, uint32 blockSize, uint32 
 	TRACE("cd_set_capacity(info = %p, capacity = %lld, blockSize = %ld)\n",
 		info, capacity, blockSize);
 
-	if (info->block_size != blockSize) {
-		if (capacity == 0) {
-			// there is obviously no medium in the drive, don't try to update
-			// the DMA resource
-			return;
-		}
+	// A live scheduler keeps its original block size. Refuse a medium
+	// we cannot address without replacing it, leaving the drive usable
+	// when a compatible medium is inserted again.
+	if (capacity == 0 || blockSize == 0 || (blockSize & (blockSize - 1)) != 0
+		|| (info->block_size != 0 && info->block_size != blockSize)) {
+		if (capacity != 0)
+			dprintf("scsi_cd: unsupported block size %" B_PRIu32 "\n", blockSize);
+		info->original_capacity = 0;
+		info->capacity = 0;
+		return;
+	}
 
-		if (info->block_size != 0) {
-			dprintf("old %" B_PRId32 ", new %" B_PRId32 "\n", info->block_size,
-				blockSize);
-			panic("updating DMAResource not yet implemented...");
-		}
-
-		// TODO: we need to replace the DMAResource in our IOScheduler
+	if (info->block_size == 0) {
 		status_t status = info->dma_resource->Init(info->node, blockSize, 1024,
 			32);
 		if (status != B_OK)

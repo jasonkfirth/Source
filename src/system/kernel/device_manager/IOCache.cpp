@@ -454,6 +454,7 @@ IOCache::_TransferRequestLineUncached(IORequest* request, off_t lineOffset,
 		request->Advance(requestOffset - actualRequestOffset);
 
 	generic_size_t requestRemaining = request->RemainingBytes() - requestLength;
+	generic_size_t prefix = requestOffset & (fDMAResource->BlockSize() - 1);
 
 	// Process single operations until the specified part of the request is
 	// finished or until an error occurs.
@@ -462,8 +463,19 @@ IOCache::_TransferRequestLineUncached(IORequest* request, off_t lineOffset,
 
 	while (request->RemainingBytes() > requestRemaining
 		&& request->Status() > 0) {
-		status_t error = fDMAResource->TranslateNext(request, &operation,
-			request->RemainingBytes() - requestRemaining);
+		// TranslateNext() counts whole device blocks. When the request
+		// continues on the next line, include the prefix of this line's
+		// first sector. On the last line the request itself limits the data.
+		generic_size_t limit = 0;
+		if (requestRemaining != 0) {
+			limit = request->RemainingBytes() - requestRemaining;
+			if (limit > ~(generic_size_t)0 - prefix)
+				return B_BAD_VALUE;
+			limit += prefix;
+			prefix = 0;
+		}
+
+		status_t error = fDMAResource->TranslateNext(request, &operation, limit);
 		if (error != B_OK)
 			return error;
 

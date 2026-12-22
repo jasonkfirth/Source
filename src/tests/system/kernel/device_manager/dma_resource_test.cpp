@@ -28,7 +28,8 @@ public:
 							TestSuiteContext();
 							~TestSuiteContext();
 
-			status_t		Init(size_t size, bool contiguous = true);
+			status_t		Init(size_t size,
+									const TestSuiteContext* backing = NULL);
 
 			addr_t			DataBase() const { return fDataBase; }
 			addr_t			PhysicalDataBase() const
@@ -148,7 +149,7 @@ public:
 		TestList::Iterator iterator = fTests.GetIterator();
 		uint32 count = 1;
 		while (Test* test = iterator.Next()) {
-			dprintf("test %lu...\n", count++);
+			dprintf("test %" B_PRIu32 "...\n", count++);
 			test->Run(fDMAResource);
 		}
 	}
@@ -164,9 +165,6 @@ public:
 private:
 	TestSuiteContext& fContext;
 	DMAResource		fDMAResource;
-	uint8*			fBase;
-	uint8*			fPhysicalBase;
-	size_t			fSize;
 	TestList		fTests;
 };
 
@@ -180,24 +178,41 @@ static DMAResource* sDMAResource;
 static IOScheduler* sIOScheduler;
 
 
-status_t
+static status_t
 do_io(void* data, IOOperation* operation)
 {
 	uint8* disk = (uint8*)sAreaAddress;
 	off_t offset = operation->Offset();
-
-	for (uint32 i = 0; i < operation->VecCount(); i++) {
-		const generic_io_vec& vec = operation->Vecs()[i];
-		generic_addr_t base = vec.base;
-		generic_size_t length = vec.length;
-
-		if (operation->IsWrite())
-			vm_memcpy_from_physical(disk + offset, base, length, false);
-		else
-			vm_memcpy_to_physical(base, disk + offset, length, false);
+	if (offset < 0 || (uint64)offset > sAreaSize
+		|| operation->Length() > sAreaSize - (size_t)offset) {
+		return B_BAD_VALUE;
 	}
 
-	if (sIOScheduler != NULL)
+	size_t remaining = (size_t)operation->Length();
+	for (uint32 i = 0; i < operation->VecCount(); i++) {
+		const generic_io_vec& vec = operation->Vecs()[i];
+		if (vec.length > remaining)
+			return B_BAD_DATA;
+
+		size_t length = (size_t)vec.length;
+		status_t status;
+		if (operation->IsWrite()) {
+			status = vm_memcpy_from_physical(disk + offset, vec.base, length,
+				false);
+		} else {
+			status = vm_memcpy_to_physical(vec.base, disk + offset, length,
+				false);
+		}
+		if (status != B_OK)
+			return status;
+
+		offset += length;
+		remaining -= length;
+	}
+	if (remaining != 0)
+		return B_BAD_DATA;
+
+	if (data != NULL)
 		sIOScheduler->OperationCompleted(operation, B_OK, operation->Length());
 	return B_OK;
 }
@@ -224,67 +239,64 @@ TestSuiteContext::~TestSuiteContext()
 void
 TestSuiteContext::_Uninit()
 {
-	delete_area(fDataArea);
-	delete_area(fCompareArea);
+	if (fDataArea >= 0)
+		delete_area(fDataArea);
+	if (fCompareArea >= 0)
+		delete_area(fCompareArea);
 }
 
 
 status_t
-TestSuiteContext::Init(size_t size, bool contiguous)
+TestSuiteContext::Init(size_t size, const TestSuiteContext* backing)
 {
-	if (!contiguous) {
-		// we can't force this, so we have to try and see
-
-		if (size != B_PAGE_SIZE * 2)
-			return B_NOT_SUPPORTED;
-
-		while (true) {
-			fDataArea = create_area("data buffer", (void**)&fDataBase,
-				B_ANY_KERNEL_ADDRESS, size, B_FULL_LOCK,
-				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-			if (fDataArea < B_OK)
-				return fDataArea;
-
-			// get memory map to see if we succeeded
-
-			physical_entry entry[2];
-			get_memory_map((void*)fDataBase, 2 * B_PAGE_SIZE, entry, 2);
-
-			if (entry[0].size == B_PAGE_SIZE) {
-				fPhysicalDataBase = (addr_t)entry[0].address;
-				fSecondPhysicalDataBase = (addr_t)entry[1].address;
-
-				dprintf("DMA Test area %p, physical %#" B_PRIxPHYSADDR
-					", second physical %#" B_PRIxPHYSADDR "\n",
-					(void*)fDataBase, entry[0].address, entry[1].address);
-				break;
-			}
-
-			// try again
-			delete_area(fDataArea);
+	void* data = NULL;
+	const uint32 protection = B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA;
+	if (backing != NULL) {
+		// Map pages zero and two of a live contiguous allocation into
+		// consecutive virtual pages. The caller owns the backing area
+		// until this alias is gone. No allocator luck or retries needed.
+		if (size != 2 * B_PAGE_SIZE || !backing->IsContiguous()
+			|| backing->Size() < 3 * B_PAGE_SIZE) {
+			return B_BAD_VALUE;
 		}
+
+		generic_io_vec pages[] = {
+			{backing->PhysicalDataBase(), B_PAGE_SIZE},
+			{backing->PhysicalDataBase() + 2 * B_PAGE_SIZE, B_PAGE_SIZE}
+		};
+		fDataArea = vm_map_physical_memory_vecs(B_SYSTEM_TEAM, "split DMA test",
+			&data, B_ANY_KERNEL_ADDRESS, NULL, protection, pages, B_COUNT_OF(pages));
 	} else {
-		fDataArea = create_area("data buffer", (void**)&fDataBase,
-			B_ANY_KERNEL_ADDRESS, size, B_CONTIGUOUS,
-			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
-		if (fDataArea < B_OK)
-			return fDataArea;
-
-		physical_entry entry;
-		get_memory_map((void*)fDataBase, B_PAGE_SIZE, &entry, 1);
-
-		fPhysicalDataBase = (addr_t)entry.address;
-		fSecondPhysicalDataBase = 0;
-
-		dprintf("DMA Test area %p, physical %#" B_PRIxPHYSADDR "\n",
-			(void*)fDataBase, entry.address);
+		fDataArea = create_area("data buffer", &data, B_ANY_KERNEL_ADDRESS,
+			size, B_CONTIGUOUS, protection);
 	}
+	if (fDataArea < B_OK)
+		return fDataArea;
 
-	fCompareArea = create_area("compare buffer", (void**)&fCompareBase,
-		B_ANY_KERNEL_ADDRESS, size, B_FULL_LOCK,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	// A multi-entry map includes a terminator in addition to both pages.
+	physical_entry entries[3] = {};
+	status_t status = get_memory_map(data, size, entries, B_COUNT_OF(entries));
+	if (status != B_OK)
+		return status;
+	if (backing != NULL) {
+		if (entries[0].size != B_PAGE_SIZE || entries[1].size != B_PAGE_SIZE
+			|| entries[0].address != backing->PhysicalDataBase()
+			|| entries[1].address != entries[0].address + 2 * B_PAGE_SIZE) {
+			return B_BAD_DATA;
+		}
+	} else if (entries[0].size != size)
+		return B_BAD_DATA;
+
+	fDataBase = reinterpret_cast<addr_t>(data);
+	fPhysicalDataBase = static_cast<addr_t>(entries[0].address);
+	fSecondPhysicalDataBase = backing != NULL ? static_cast<addr_t>(entries[1].address) : 0;
+
+	void* compare = NULL;
+	fCompareArea = create_area("compare buffer", &compare, B_ANY_KERNEL_ADDRESS,
+		size, B_FULL_LOCK, protection);
 	if (fCompareArea < B_OK)
 		return fCompareArea;
+	fCompareBase = reinterpret_cast<addr_t>(compare);
 
 	fSize = size;
 	return B_OK;
@@ -302,7 +314,9 @@ Test::Test(TestSuite& suite, off_t offset, size_t length, bool isWrite,
 	fLength(length),
 	fIsWrite(isWrite),
 	fFlags(flags),
+	fSourceVecs(),
 	fSourceCount(0),
+	fResults(),
 	fResultCount(0)
 {
 }
@@ -311,14 +325,21 @@ Test::Test(TestSuite& suite, off_t offset, size_t length, bool isWrite,
 Test&
 Test::AddSource(addr_t address, size_t length)
 {
-	if (fSuite.IsContiguous() || (fFlags & B_PHYSICAL_IO_REQUEST) != 0
-		|| address < B_PAGE_SIZE) {
-		fSourceVecs[fSourceCount].base
-			= ((fFlags & B_PHYSICAL_IO_REQUEST) == 0
-				? fSuite.DataBase() : fSuite.PhysicalDataBase()) + address;
+	if (fSourceCount >= sizeof(fSourceVecs) / sizeof(fSourceVecs[0]))
+		_Panic("too many source vectors");
+
+	if (address >= fSuite.Size() || length > fSuite.Size() - address)
+		_Panic("source vector exceeds test area");
+
+	if ((fFlags & B_PHYSICAL_IO_REQUEST) == 0)
+		fSourceVecs[fSourceCount].base = fSuite.DataBase() + address;
+	else if (fSuite.IsContiguous() || address < B_PAGE_SIZE) {
+		if (!fSuite.IsContiguous() && length > B_PAGE_SIZE - address)
+			_Panic("physical vector crosses discontiguous pages");
+		fSourceVecs[fSourceCount].base = fSuite.PhysicalDataBase() + address;
 	} else {
-		fSourceVecs[fSourceCount].base
-			= fSuite.SecondPhysicalDataBase() + address;
+		fSourceVecs[fSourceCount].base = fSuite.SecondPhysicalDataBase()
+			+ (address - B_PAGE_SIZE);
 	}
 	fSourceVecs[fSourceCount].length = length;
 	fSourceCount++;
@@ -330,6 +351,9 @@ Test::AddSource(addr_t address, size_t length)
 Test&
 Test::NextResult(off_t offset, bool partialBegin, bool partialEnd)
 {
+	if (fResultCount >= sizeof(fResults) / sizeof(fResults[0]))
+		_Panic("too many expected operations");
+
 	fResults[fResultCount].offset = offset;
 	fResults[fResultCount].count = 0;
 	fResults[fResultCount].partial_begin = partialBegin;
@@ -343,7 +367,11 @@ Test::NextResult(off_t offset, bool partialBegin, bool partialEnd)
 Test&
 Test::AddTarget(addr_t base, size_t length, bool usesBounceBuffer)
 {
+	if (fResultCount == 0)
+		_Panic("target without an expected operation");
 	struct result_t& result = fResults[fResultCount - 1];
+	if (result.count >= sizeof(result.targets) / sizeof(result.targets[0]))
+		_Panic("too many expected vectors");
 	struct target_t& target = result.targets[result.count++];
 
 	target.address = base;
@@ -357,30 +385,22 @@ Test::AddTarget(addr_t base, size_t length, bool usesBounceBuffer)
 addr_t
 Test::_SourceToVirtual(addr_t source)
 {
-	if ((fFlags & B_PHYSICAL_IO_REQUEST) != 0) {
-		if (!fSuite.IsContiguous() && source >= B_PAGE_SIZE)
-			return source - fSuite.SecondPhysicalDataBase() + fSuite.DataBase();
+	if ((fFlags & B_PHYSICAL_IO_REQUEST) == 0)
+		return source;
 
-		return source - fSuite.PhysicalDataBase() + fSuite.DataBase();
+	if (!fSuite.IsContiguous() && source >= fSuite.SecondPhysicalDataBase()
+		&& source - fSuite.SecondPhysicalDataBase() < B_PAGE_SIZE) {
+		return fSuite.DataBase() + B_PAGE_SIZE
+			+ (source - fSuite.SecondPhysicalDataBase());
 	}
-
-	return source;
+	return fSuite.DataBase() + (source - fSuite.PhysicalDataBase());
 }
 
 
 addr_t
 Test::_SourceToCompare(addr_t source)
 {
-	if ((fFlags & B_PHYSICAL_IO_REQUEST) != 0) {
-		if (!fSuite.IsContiguous() && source >= B_PAGE_SIZE) {
-			return source - fSuite.SecondPhysicalDataBase()
-				+ fSuite.CompareBase();
-		}
-
-		return source - fSuite.PhysicalDataBase() + fSuite.CompareBase();
-	}
-
-	return source - fSuite.DataBase() + fSuite.CompareBase();
+	return fSuite.CompareBase() + (_SourceToVirtual(source) - fSuite.DataBase());
 }
 
 
@@ -420,7 +440,6 @@ Test::_Prepare()
 
 	if (fIsWrite) {
 		// copy data from source
-		off_t offset = fOffset;
 		size_t length = fLength;
 
 		for (uint32 i = 0; i < fSourceCount; i++) {
@@ -429,7 +448,6 @@ Test::_Prepare()
 
 			memcpy(compare, (void*)_SourceToVirtual(fSourceVecs[i].base),
 				vecLength);
-			offset += vecLength;
 			length -= vecLength;
 		}
 	} else {
@@ -460,7 +478,7 @@ Test::_CheckCompare()
 
 	for (size_t i = 0; i < fSuite.Size(); i++) {
 		if (data[i] != compare[i]) {
-			dprintf("offset %lu differs, %s:\n", i,
+			dprintf("offset %" B_PRIuSIZE " differs, %s:\n", i,
 				fIsWrite ? "write" : "read");
 			i &= ~63;
 			dump_block((char*)&data[i], min_c(64, fSuite.Size() - i), "  ");
@@ -482,13 +500,14 @@ Test::_CheckWrite()
 
 	uint8* disk = (uint8*)sAreaAddress;
 	for (size_t i = 0; i < sAreaSize; i++) {
-		if (i >= fOffset && i < fOffset + fLength)
+		if (fOffset >= 0 && i >= (uint64)fOffset && i - (uint64)fOffset < fLength)
 			continue;
 
 		if (disk[i] != i % 26 + 'a') {
-			dprintf("disk[i] %c, expected %c, i %lu, fLength + fOffset %lld\n",
-				disk[i], (int)(i % 26 + 'a'), i, fLength + fOffset);
-			dprintf("offset %lu differs, touched innocent data:\n", i);
+			dprintf("disk[i] %c, expected %c, i %" B_PRIuSIZE ", "
+				"fLength + fOffset %" B_PRIu64 "\n",
+				disk[i], (int)(i % 26 + 'a'), i, fLength + (uint64)fOffset);
+			dprintf("offset %" B_PRIuSIZE " differs, touched innocent data:\n", i);
 			i &= ~63;
 			dump_block((char*)&disk[i], min_c(64, fSuite.Size() - i), "  ");
 
@@ -507,7 +526,7 @@ Test::_CheckWrite()
 
 		for (uint32 j = 0; j < vecLength; j++) {
 			if (disk[offset + j] != data[j]) {
-				dprintf("offset %lu differs, found on disk:\n", j);
+				dprintf("offset %" B_PRIu32 " differs, found on disk:\n", j);
 				j &= ~63;
 				dump_block((char*)&disk[offset + j],
 					min_c(64, fSuite.Size() - i), "  ");
@@ -537,20 +556,41 @@ Test::_CheckResults()
 status_t
 Test::_DoIO(IOOperation& operation)
 {
-	return do_io(NULL, &operation);
+	status_t status = do_io(NULL, &operation);
+	if (status != B_OK)
+		_Panic("transfer failed: %s", strerror(status));
+	return status;
 }
 
 
 void
 Test::Run(DMAResource& resource)
 {
+	// The final source vector may be larger than the requested I/O.
+	// IOBuffer requires the exact span after clipping that last vector.
+	generic_size_t lastSize = fLength;
+	for (uint32 i = 1; i < fSourceCount; i++) {
+		if (fSourceVecs[i - 1].length >= lastSize)
+			_Panic("unused trailing vector");
+		lastSize -= fSourceVecs[i - 1].length;
+	}
+	if (fSourceCount == 0 || lastSize > fSourceVecs[fSourceCount - 1].length)
+		_Panic("short source vector list");
 	_Prepare();
 
 	IORequest request;
-	status_t status = request.Init(fOffset, fSourceVecs, fSourceCount,
+	status_t status = request.Init(fOffset, 0, lastSize, fSourceVecs, fSourceCount,
 		fLength, fIsWrite, fFlags);
 	if (status != B_OK)
 		_Panic("request init failed: %s\n", strerror(status));
+
+	// Direct translations bypass ScheduleRequest() and NotifyFinished().
+	// Pin virtual vectors for the same lifetime as the scheduler does.
+	if (request.Buffer()->IsVirtual()) {
+		status = request.Buffer()->LockMemory(request.TeamID(), request.IsWrite());
+		if (status != B_OK)
+			_Panic("locking request failed: %s\n", strerror(status));
+	}
 
 	uint32 resultIndex = 0;
 
@@ -559,7 +599,7 @@ Test::Run(DMAResource& resource)
 		if (resultIndex >= fResultCount)
 			_Panic("no results left");
 
-		status_t status = resource.TranslateNext(&request, &operation, 0);
+		status = resource.TranslateNext(&request, &operation, 0);
 		if (status != B_OK) {
 			_Panic("DMAResource::TranslateNext() failed: %s\n",
 				strerror(status));
@@ -572,7 +612,7 @@ Test::Run(DMAResource& resource)
 			" (%" B_PRIdOFF "/%" B_PRIuGENADDR ")\n", operation.Offset(),
 			operation.Length(), operation.OriginalOffset(),
 			operation.OriginalLength());
-		dprintf("  DMABuffer %p, %lu vecs, bounce buffer: %p (%p) %s\n", buffer,
+		dprintf("  DMABuffer %p, %" B_PRIu32 " vecs, bounce buffer: %p (%p) %s\n", buffer,
 			buffer->VecCount(), buffer->BounceBufferAddress(),
 			(void*)buffer->PhysicalBounceBufferAddress(),
 			operation.UsesBounceBuffer() ? "used" : "unused");
@@ -590,14 +630,14 @@ Test::Run(DMAResource& resource)
 
 		const result_t& result = fResults[resultIndex];
 		if (result.count != buffer->VecCount())
-			panic("result count differs (expected %lu)\n", result.count);
+			panic("result count differs (expected %" B_PRIu32 ")\n", result.count);
 
 		for (uint32 i = 0; i < result.count; i++) {
 			const target_t& target = result.targets[i];
 			const generic_io_vec& vec = buffer->VecAt(i);
 
 			if (target.length != vec.length)
-				_Panic("[%lu] length differs", i);
+				_Panic("[%" B_PRIu32 "] length differs", i);
 
 			generic_addr_t address;
 			if (target.uses_bounce_buffer) {
@@ -617,7 +657,7 @@ Test::Run(DMAResource& resource)
 		}
 
 		_DoIO(operation);
-		operation.SetStatus(B_OK);
+		operation.SetStatus(B_OK, operation.Length());
 		bool finished = operation.Finish();
 		bool isPartial = result.partial_begin || result.partial_end;
 		if (finished == (isPartial && fIsWrite))
@@ -626,30 +666,33 @@ Test::Run(DMAResource& resource)
 		if (!finished) {
 			dprintf("  operation not done yet!\n");
 			_DoIO(operation);
-			operation.SetStatus(B_OK);
+			operation.SetStatus(B_OK, operation.Length());
 
 			isPartial = result.partial_begin && result.partial_end;
 			finished = operation.Finish();
-			if (finished == result.partial_begin && result.partial_end)
+			if (finished == isPartial)
 				_Panic("partial finished %s", finished ? "early" : "late");
 
 			if (!finished) {
 				dprintf("  operation not done yet!\n");
 				_DoIO(operation);
-				operation.SetStatus(B_OK);
+				operation.SetStatus(B_OK, operation.Length());
 
 				if (!operation.Finish())
 					_Panic("operation doesn't finish");
 			}
 		}
 
-		request.OperationFinished(&operation, operation.Status(),
-			false,
-			operation.OriginalOffset() - operation.Parent()->Offset()
-				+ operation.OriginalLength());
+		request.OperationFinished(&operation);
+		resource.RecycleBuffer(buffer);
 
 		resultIndex++;
 	}
+
+	if (resultIndex != fResultCount)
+		_Panic("missing expected operation");
+	if (request.Buffer()->IsMemoryLocked())
+		request.Buffer()->UnlockMemory(request.TeamID(), request.IsWrite());
 
 	_CheckResults();
 }
@@ -666,12 +709,12 @@ Test::_Panic(const char* message,...)
 	va_end(args);
 
 	dprintf("test failed\n");
-	dprintf("  offset:  %lld\n", fOffset);
+	dprintf("  offset:  %" B_PRIdOFF "\n", fOffset);
 	dprintf("  base:    %p (physical: %p)\n", (void*)fSuite.DataBase(),
 		(void*)fSuite.PhysicalDataBase());
-	dprintf("  length:  %lu\n", fLength);
+	dprintf("  length:  %" B_PRIuSIZE "\n", fLength);
 	dprintf("  write:   %d\n", fIsWrite);
-	dprintf("  flags:   %#lx\n", fFlags);
+	dprintf("  flags:   %#" B_PRIx32 "\n", fFlags);
 	dprintf("  sources:\n");
 	for (uint32 i = 0; i < fSourceCount; i++) {
 		dprintf("    [%#" B_PRIxGENADDR ", %" B_PRIuGENADDR "]\n",
@@ -679,15 +722,15 @@ Test::_Panic(const char* message,...)
 	}
 	for (uint32 i = 0; i < fResultCount; i++) {
 		const result_t& result = fResults[i];
-		dprintf("  result %lu:\n", i);
-		dprintf("    offset:  %lld\n", result.offset);
+		dprintf("  result %" B_PRIu32 ":\n", i);
+		dprintf("    offset:  %" B_PRIdOFF "\n", result.offset);
 		dprintf("    partial: %d/%d\n", result.partial_begin,
 			result.partial_end);
 
 		for (uint32 k = 0; k < result.count; k++) {
 			const target_t& target = result.targets[k];
-			dprintf("    [%p, %lu, %d]\n", (void*)target.address, target.length,
-				target.uses_bounce_buffer);
+			dprintf("    [%p, %" B_PRIuSIZE ", %d]\n",
+				reinterpret_cast<void*>(target.address), target.length, target.uses_bounce_buffer);
 		}
 	}
 
@@ -1012,6 +1055,13 @@ run_tests_mean_restrictions(TestSuiteContext& context)
 
 	TestSuite suite(context, "mean", restrictions, 512);
 
+	// The source lies 1024 bytes below the DMA window. Only the
+	// requested 512 bytes may reach the disk, even via a bounce buffer.
+	suite.AddTest(0, 512, true, B_PHYSICAL_IO_REQUEST)
+		.AddSource(0, 512)
+		.NextResult(0, false, false)
+			.AddTarget(0, 512, true);
+
 	suite.AddTest(0, 1024, false, 0)
 		.AddSource(0, 1024)
 		.NextResult(0, false, false)
@@ -1047,13 +1097,211 @@ run_tests_non_contiguous_no_restrictions(TestSuiteContext& context)
 	TestSuite suite(context, "non contiguous, no restrictions", restrictions,
 		512);
 
-	suite.AddTest(0, 8192, false, 0)
-		.AddSource(0, 8192)
+	// The virtual request spans a mapping split. The physical request
+	// must name each page separately. Both must produce identical vectors.
+	const size_t page = B_PAGE_SIZE;
+	suite.AddTest(0, 2 * page, false, 0)
+		.AddSource(0, 2 * page)
 		.NextResult(0, false, false)
-			.AddTarget(0, 4096, false)
-			.AddTarget(4096, 4096, false);
+			.AddTarget(0, page, false)
+			.AddTarget(page, page, false);
+	suite.AddTest(0, 2 * page, false, B_PHYSICAL_IO_REQUEST)
+		.AddSource(0, page)
+		.AddSource(page, page)
+		.NextResult(0, false, false)
+			.AddTarget(0, page, false)
+			.AddTarget(page, page, false);
 
 	suite.Run();
+}
+
+
+// IOCache passes the remaining payload as the limit, even when the
+// optical drive has to read a whole sector to supply those bytes.
+static void
+test_short_read(const TestSuiteContext& context)
+{
+	dma_restrictions restrictions = {};
+	restrictions.max_transfer_size = 2048;
+	DMAResource resource;
+	if (resource.Init(restrictions, 2048, 1, 1) != B_OK)
+		panic("cannot initialize optical DMA test");
+
+	IORequest request;
+	IOOperation operation;
+	if (request.Init(0, context.PhysicalDataBase(), 512, false, B_PHYSICAL_IO_REQUEST) != B_OK
+		|| resource.TranslateNext(&request, &operation, request.RemainingBytes()) != B_OK
+		|| !operation.UsesBounceBuffer() || operation.Length() != 2048
+		|| operation.OriginalLength() != 512 || request.RemainingBytes() != 0) {
+		panic("short read did not cover exactly one optical sector");
+	}
+	operation.SetStatus(B_CANCELED, 0);
+	request.OperationFinished(&operation);
+	resource.RecycleBuffer(operation.Buffer());
+}
+
+
+// The first byte of the sector is outside the request, but it still
+// counts against both the device limit and the scheduler's byte budget.
+static void
+test_partial_transfer_limit(const TestSuiteContext& context)
+{
+	const size_t block = DMA_TEST_BLOCK_SIZE;
+	dma_restrictions restrictions = {};
+	restrictions.boundary = 64 * 1024; // AHCI DMA boundary
+	restrictions.max_transfer_size = 2 * block;
+	DMAResource resource;
+	if (resource.Init(restrictions, block, 1, 1) != B_OK)
+		panic("cannot initialize partial transfer test");
+
+	for (size_t limit = block; limit <= 2 * block; limit += block) {
+		for (int write = 0; write < 2; write++) {
+			generic_io_vec vecs[] = {
+				{ context.PhysicalDataBase(), limit - 1 },
+				{ context.PhysicalDataBase() + B_PAGE_SIZE, 1 }
+			};
+			IORequest request;
+			IOOperation operation;
+			if (request.Init(1, vecs, 2, limit, write != 0,
+					B_PHYSICAL_IO_REQUEST) != B_OK
+				|| resource.TranslateNext(&request, &operation, limit) != B_OK
+				|| operation.TotalLength() != limit
+				|| operation.OriginalLength() != limit - 1
+				|| request.RemainingBytes() != 1) {
+				panic("partial transfer exceeded the operation or device limit");
+			}
+			operation.SetStatus(B_CANCELED, 0);
+			request.OperationFinished(&operation);
+			resource.RecycleBuffer(operation.Buffer());
+		}
+	}
+}
+
+
+// A busy bounce pool must not consume the last free DMA descriptor. Hold a
+// partial write across the failed translation, then retry the same request.
+static void
+test_busy_bounce_pool(const TestSuiteContext& context)
+{
+	dma_restrictions restrictions = {};
+	DMAResource noBuffers;
+	DMAResource noBounce;
+	DMAResource unrestricted;
+	if (noBuffers.Init(restrictions, DMA_TEST_BLOCK_SIZE, 0, 1) != B_BAD_VALUE
+		|| noBounce.Init(restrictions, DMA_TEST_BLOCK_SIZE, 1, 0) != B_BAD_VALUE
+		|| unrestricted.Init(restrictions, 1, 1, 0) != B_OK) {
+		panic("invalid DMA pool capacity check");
+	}
+
+	DMAResource resource;
+	if (resource.Init(restrictions, DMA_TEST_BLOCK_SIZE, 2, 1) != B_OK)
+		panic("cannot initialize DMA pool test");
+
+	IORequest first;
+	IORequest second;
+	if (first.Init(1, context.PhysicalDataBase(), 1, true, B_PHYSICAL_IO_REQUEST) != B_OK
+		|| second.Init(2, context.PhysicalDataBase(), 1, true, B_PHYSICAL_IO_REQUEST) != B_OK) {
+		panic("cannot initialize partial writes");
+	}
+
+	IOOperation held;
+	IOOperation retry;
+	if (resource.TranslateNext(&first, &held, 0) != B_OK || !held.UsesBounceBuffer())
+		panic("partial write did not reserve the bounce buffer");
+	for (int i = 0; i < 3; i++) {
+		if (resource.TranslateNext(&second, &retry, 0) != B_BUSY
+			|| second.RemainingBytes() != 1) {
+			panic("busy DMA pool advanced the request");
+		}
+	}
+
+	uint32 buffers;
+	uint32 bounceBuffers;
+	resource.GetFreeBufferCounts(buffers, bounceBuffers);
+	if (buffers != 1 || bounceBuffers != 0)
+		panic("busy retry changed the available DMA buffers");
+
+	// Exercise cancellation before the partial read is issued.
+	held.SetStatus(B_CANCELED, 0);
+	first.OperationFinished(&held);
+	resource.RecycleBuffer(held.Buffer());
+	if (resource.TranslateNext(&second, &retry, 0) != B_OK)
+		panic("DMA pool did not recover");
+	retry.SetStatus(B_CANCELED, 0);
+	second.OperationFinished(&retry);
+	resource.RecycleBuffer(retry.Buffer());
+
+	// A single surviving descriptor could satisfy the retry. Reserve both
+	// on direct transfers, which leave the bounce buffer available.
+	IORequest aligned[2];
+	IOOperation operations[2];
+	for (int i = 0; i < 2; i++) {
+		if (aligned[i].Init(0, context.PhysicalDataBase(), DMA_TEST_BLOCK_SIZE,
+				false, B_PHYSICAL_IO_REQUEST) != B_OK
+			|| resource.TranslateNext(&aligned[i], &operations[i], 0) != B_OK) {
+			panic("busy retry leaked a DMA descriptor");
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		operations[i].SetStatus(B_CANCELED, 0);
+		aligned[i].OperationFinished(&operations[i]);
+		resource.RecycleBuffer(operations[i].Buffer());
+	}
+}
+
+
+// The parent is always a write. The host must see reads for the partial
+// sectors first, followed by one write with untouched bytes preserved.
+static void
+test_partial_write_phases(TestSuiteContext& context)
+{
+	dma_restrictions restrictions = {};
+	DMAResource resource;
+	const size_t block = DMA_TEST_BLOCK_SIZE;
+	if (resource.Init(restrictions, block, 1, 1) != B_OK)
+		panic("cannot initialize partial write test");
+
+	uint8* disk = static_cast<uint8*>(sAreaAddress);
+	uint8* data = reinterpret_cast<uint8*>(context.DataBase());
+	memset(data, 0x3c, block / 2);
+	memset(data + B_PAGE_SIZE, 0xc3, block / 2);
+	generic_io_vec vecs[] = {
+		{ context.PhysicalDataBase(), block / 2 },
+		{ context.PhysicalDataBase() + B_PAGE_SIZE, block / 2 }
+	};
+
+	for (size_t offset = 0; offset < block; offset++) {
+		memset(disk, 0x5a, 2 * block);
+		IORequest request;
+		IOOperation operation;
+		if (request.Init((off_t)offset, vecs, 2, block, true,
+				B_PHYSICAL_IO_REQUEST) != B_OK
+			|| resource.TranslateNext(&request, &operation, 0) != B_OK) {
+			panic("cannot prepare partial write");
+		}
+
+		int reads = offset == 0 ? 0 : 2;
+		for (int phase = 0; phase <= reads; phase++) {
+			if (operation.IsWrite() != (phase == reads)
+				|| do_io(NULL, &operation) != B_OK) {
+				panic("incorrect partial transfer phase");
+			}
+			operation.SetStatus(B_OK, operation.Length());
+			if (operation.Finish() != (phase == reads))
+				panic("unexpected partial transfer completion");
+		}
+		request.OperationFinished(&operation);
+		resource.RecycleBuffer(operation.Buffer());
+		for (size_t i = 0; i < 2 * block; i++) {
+			uint8 expected = 0x5a;
+			if (i >= offset && i < offset + block)
+				expected = i - offset < block / 2 ? 0x3c : 0xc3;
+			if (disk[i] != expected) {
+				panic("partial write at %" B_PRIuSIZE " changed byte %"
+					B_PRIuSIZE, offset, i);
+			}
+		}
+	}
 }
 
 
@@ -1063,8 +1311,12 @@ run_test()
 	TestSuiteContext context;
 	status_t status = context.Init(4 * B_PAGE_SIZE);
 	if (status != B_OK)
-		return;
+		panic("dma test area allocation failed: %s", strerror(status));
 
+	test_short_read(context);
+	test_partial_transfer_limit(context);
+	test_busy_bounce_pool(context);
+	test_partial_write_phases(context);
 	run_tests_no_restrictions(context);
 	run_tests_address_restrictions(context);
 	run_tests_alignment_restrictions(context);
@@ -1074,13 +1326,24 @@ run_test()
 	run_tests_interesting_restrictions(context);
 	run_tests_mean_restrictions(context);
 
-	// physical non-contiguous
+	// There is only one vector, so the driver has to bounce the entire
+	// sector. Compare the bytes outside the requested span as well.
+	dma_restrictions single = {};
+	single.max_segment_count = 1;
+	single.max_transfer_size = DMA_TEST_BLOCK_SIZE;
+	TestSuite one(context, "single-vector short read", single, DMA_TEST_BLOCK_SIZE);
+	one.AddTest(23, 1, false, 0)
+		.AddSource(0, 1)
+		.NextResult(0, true, true)
+			.AddTarget(0, DMA_TEST_BLOCK_SIZE, true);
+	one.Run();
 
-	status = context.Init(2 * B_PAGE_SIZE, false);
+	TestSuiteContext fragmented;
+	status = fragmented.Init(2 * B_PAGE_SIZE, &context);
 	if (status != B_OK)
-		return;
-
-	run_tests_non_contiguous_no_restrictions(context);
+		panic("dma fragmented test area failed: %s", strerror(status));
+	run_tests_non_contiguous_no_restrictions(fragmented);
+	dprintf("DMA split virtual and physical pages passed\n");
 
 	dprintf("All tests passed!\n");
 }
@@ -1105,7 +1368,7 @@ static status_t
 dma_test_register_device(device_node *parent)
 {
 	device_attr attrs[] = {
-		{B_DEVICE_PRETTY_NAME, B_STRING_TYPE, {string: "DMA Test"}},
+		{B_DEVICE_PRETTY_NAME, B_STRING_TYPE, { .string = "DMA Test" }},
 		{NULL}
 	};
 
@@ -1188,7 +1451,7 @@ dma_test_init_device(void *driverCookie, void **_deviceCookie)
 		return status;
 	}
 
-	sIOScheduler->SetCallback(&do_io, NULL);
+	sIOScheduler->SetCallback(&do_io, sIOScheduler);
 	return B_OK;
 }
 
@@ -1196,6 +1459,10 @@ dma_test_init_device(void *driverCookie, void **_deviceCookie)
 static void
 dma_test_uninit_device(void *deviceCookie)
 {
+	delete sIOScheduler;
+	sIOScheduler = NULL;
+	delete sDMAResource;
+	sDMAResource = NULL;
 }
 
 
@@ -1226,10 +1493,10 @@ dma_test_read(void *cookie, off_t pos, void *buffer, size_t *_length)
 {
 	size_t length = *_length;
 
-	if (pos >= sAreaSize)
+	if (pos < 0 || (uint64)pos >= sAreaSize)
 		return B_BAD_VALUE;
-	if (pos + length > sAreaSize)
-		length = sAreaSize - pos;
+	if (length > sAreaSize - (size_t)pos)
+		length = sAreaSize - (size_t)pos;
 
 #if 1
 	IORequest request;
@@ -1258,10 +1525,10 @@ dma_test_write(void *cookie, off_t pos, const void *buffer, size_t *_length)
 {
 	size_t length = *_length;
 
-	if (pos >= sAreaSize)
+	if (pos < 0 || (uint64)pos >= sAreaSize)
 		return B_BAD_VALUE;
-	if (pos + length > sAreaSize)
-		length = sAreaSize - pos;
+	if (length > sAreaSize - (size_t)pos)
+		length = sAreaSize - (size_t)pos;
 
 #if 1
 	IORequest request;

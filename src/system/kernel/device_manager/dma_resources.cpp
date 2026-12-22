@@ -7,6 +7,8 @@
 
 #include "dma_resources.h"
 
+#include <stdint.h>
+
 #include <device_manager.h>
 
 #include <kernel.h>
@@ -32,15 +34,18 @@ const phys_size_t kMaxBounceBufferSize = 4 * B_PAGE_SIZE;
 DMABuffer*
 DMABuffer::Create(size_t count)
 {
-	ASSERT(count < (UINT32_MAX / sizeof(generic_io_vec)));
+	if (count == 0 || count >= UINT32_MAX / sizeof(generic_io_vec)
+		|| count - 1 > (SIZE_MAX - sizeof(DMABuffer)) / sizeof(generic_io_vec))
+		return NULL;
 
 	DMABuffer* buffer = (DMABuffer*)malloc(
 		sizeof(DMABuffer) + sizeof(generic_io_vec) * (count - 1));
 	if (buffer == NULL)
 		return NULL;
 
-	buffer->fCapacity = count;
-	buffer->fVecCount = count;
+	buffer->fCapacity = static_cast<uint32>(count);
+	buffer->fVecCount = static_cast<uint32>(count);
+	buffer->fBounceBuffer = NULL;
 	return buffer;
 }
 
@@ -71,8 +76,8 @@ DMABuffer::UsesBounceBufferAt(uint32 index)
 		return false;
 
 	return fVecs[index].base >= fBounceBuffer->physical_address
-		&& fVecs[index].base
-				< fBounceBuffer->physical_address + fBounceBuffer->size;
+		&& fVecs[index].base - fBounceBuffer->physical_address
+			< fBounceBuffer->size;
 }
 
 
@@ -81,9 +86,12 @@ DMABuffer::Dump() const
 {
 	kprintf("DMABuffer at %p\n", this);
 
-	kprintf("  bounce buffer:      %p (physical %#" B_PRIxPHYSADDR ")\n",
-		fBounceBuffer->address, fBounceBuffer->physical_address);
-	kprintf("  bounce buffer size: %" B_PRIxPHYSADDR "\n", fBounceBuffer->size);
+	if (fBounceBuffer != NULL) {
+		kprintf("  bounce buffer:      %p (physical %#" B_PRIxPHYSADDR ")\n",
+			fBounceBuffer->address, fBounceBuffer->physical_address);
+		kprintf("  bounce buffer size: %" B_PRIxPHYSADDR "\n",
+			fBounceBuffer->size);
+	}
 	kprintf("  vecs:               %" B_PRIu32 "\n", fVecCount);
 
 	for (uint32 i = 0; i < fVecCount; i++) {
@@ -108,10 +116,16 @@ DMAResource::DMAResource()
 DMAResource::~DMAResource()
 {
 	mutex_lock(&fLock);
-	mutex_destroy(&fLock);
+	// The owner must join its scheduler and recycle all operations first.
+	// Every cached bounce buffer owns exactly one contiguous VM area.
+	while (DMABuffer* buffer = fDMABuffers.RemoveHead())
+		free(buffer);
+	while (DMABounceBuffer* buffer = fBounceBuffers.RemoveHead()) {
+		delete_area(area_for(buffer->address));
+		delete buffer;
+	}
 	free(fScratchVecs);
-
-// TODO: Delete DMABuffers and BounceBuffers!
+	mutex_destroy(&fLock);
 }
 
 
@@ -164,8 +178,15 @@ status_t
 DMAResource::Init(const dma_restrictions& restrictions,
 	generic_size_t blockSize, uint32 bufferCount, uint32 bounceBufferCount)
 {
-	ASSERT(restrictions.alignment <= blockSize);
-	ASSERT(fBlockSize == 0);
+	// Translation aligns offsets with a mask. A non-power-of-two block
+	// size or alignment would silently select the wrong disk sector.
+	if (fBlockSize != 0 || bufferCount == 0 || bufferCount > INT32_MAX
+		|| (blockSize & (blockSize - 1)) != 0
+		|| (restrictions.alignment & (restrictions.alignment - 1)) != 0
+		|| restrictions.alignment > max_c(blockSize, 1)
+		|| restrictions.max_segment_count > INT32_MAX) {
+		return B_BAD_VALUE;
+	}
 
 	fRestrictions = restrictions;
 	fBlockSize = blockSize == 0 ? 1 : blockSize;
@@ -185,7 +206,12 @@ DMAResource::Init(const dma_restrictions& restrictions,
 		fRestrictions.max_segment_size = ~(generic_size_t)0;
 
 	if (_NeedsBoundsBuffers()) {
-		fBounceBufferSize = fRestrictions.max_segment_size
+		// A zero-capacity pool can never recover from B_BUSY. The
+		// scheduler would keep retrying a request with no active I/O.
+		if (bounceBufferCount == 0)
+			return B_BAD_VALUE;
+
+		fBounceBufferSize = min_c(fRestrictions.max_segment_size, kMaxBounceBufferSize)
 			* min_c(fRestrictions.max_segment_count, 4);
 		if (fBounceBufferSize > kMaxBounceBufferSize)
 			fBounceBufferSize = kMaxBounceBufferSize;
@@ -202,6 +228,10 @@ DMAResource::Init(const dma_restrictions& restrictions,
 		fRestrictions.boundary, fRestrictions.max_transfer_size,
 		fRestrictions.max_segment_size);
 
+	if (static_cast<size_t>(fRestrictions.max_segment_count)
+		> SIZE_MAX / sizeof(generic_io_vec))
+		return B_BAD_VALUE;
+
 	fScratchVecs = (generic_io_vec*)malloc(
 		sizeof(generic_io_vec) * fRestrictions.max_segment_count);
 	if (fScratchVecs == NULL)
@@ -215,6 +245,10 @@ DMAResource::Init(const dma_restrictions& restrictions,
 
 		fDMABuffers.Add(buffer);
 	}
+
+	// Byte-addressable, unconstrained transfers need no bounce area.
+	if (!_NeedsBoundsBuffers())
+		return B_OK;
 
 	// TODO: create bounce buffers in as few areas as feasible
 	for (size_t i = 0; i < fBounceBufferCount; i++) {
@@ -253,10 +287,24 @@ DMAResource::CreateBounceBuffer(DMABounceBuffer** _buffer)
 	virtual_address_restrictions virtualRestrictions = {};
 	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
 	physical_address_restrictions physicalRestrictions = {};
-	physicalRestrictions.low_address = fRestrictions.low_address;
+	// The VM rounds the lower bound down to a page. Start at the first
+	// page wholly accessible to the device, and reject an empty window.
+	if (fRestrictions.low_address > fRestrictions.high_address
+		|| fRestrictions.high_address - fRestrictions.low_address < size)
+		return B_BAD_VALUE;
+	physicalRestrictions.low_address = ROUNDUP(fRestrictions.low_address, B_PAGE_SIZE);
 	physicalRestrictions.high_address = fRestrictions.high_address;
+	if (physicalRestrictions.low_address > physicalRestrictions.high_address - size)
+		return B_BAD_VALUE;
 	physicalRestrictions.alignment = fRestrictions.alignment;
-	physicalRestrictions.boundary = fRestrictions.boundary;
+
+	// Keep the pool within a single boundary when the entire area fits.
+	// Smaller boundaries are enforced per vector in _AddBounceBuffer().
+	const generic_size_t boundary = fRestrictions.boundary;
+	if (boundary >= size && (boundary & (boundary - 1)) == 0
+		&& (phys_size_t)boundary == boundary) {
+		physicalRestrictions.boundary = (phys_size_t)boundary;
+	}
 	area = create_area_etc(B_SYSTEM_TEAM, "dma buffer", size, B_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
 		&physicalRestrictions, &bounceBuffer);
@@ -264,15 +312,20 @@ DMAResource::CreateBounceBuffer(DMABounceBuffer** _buffer)
 		return area;
 
 	physical_entry entry;
-	if (get_memory_map(bounceBuffer, size, &entry, 1) != B_OK) {
-		panic("get_memory_map() failed.");
+	status_t error = get_memory_map(bounceBuffer, size, &entry, 1);
+	if (error != B_OK) {
 		delete_area(area);
-		return B_ERROR;
+		return error;
 	}
 
 	physicalBase = entry.address;
 
-	ASSERT(fRestrictions.high_address >= physicalBase + size);
+	if (entry.size < size || physicalBase < fRestrictions.low_address
+		|| physicalBase > fRestrictions.high_address
+		|| size > fRestrictions.high_address - physicalBase) {
+		delete_area(area);
+		return B_BAD_ADDRESS;
+	}
 
 	DMABounceBuffer* buffer = new(std::nothrow) DMABounceBuffer;
 	if (buffer == NULL) {
@@ -296,11 +349,11 @@ DMAResource::_RestrictBoundaryAndSegmentSize(generic_addr_t base,
 	if (length > fRestrictions.max_segment_size)
 		length = fRestrictions.max_segment_size;
 	if (fRestrictions.boundary > 0) {
-		generic_addr_t baseBoundary = base / fRestrictions.boundary;
-		if (baseBoundary
-				!= (base + (length - 1)) / fRestrictions.boundary) {
-			length = (baseBoundary + 1) * fRestrictions.boundary - base;
-		}
+		// Subtraction also handles zero length and the highest address.
+		generic_size_t remaining = fRestrictions.boundary
+			- base % fRestrictions.boundary;
+		if (length > remaining)
+			length = remaining;
 	}
 }
 
@@ -343,9 +396,8 @@ DMAResource::_CutBuffer(DMABuffer& buffer, phys_addr_t& physicalBounceBuffer,
 	If \a fixedLength is requested, this function will fail if it cannot
 	satisfy the request.
 
-	\return 0 if the request cannot be satisfied. There could have been some
-		additions to the DMA buffer, and you will need to cut them back.
-	TODO: is that what we want here?
+	\return 0 if the request cannot be satisfied. A fixed-length request
+		leaves the buffer unchanged on failure.
 	\return >0 the number of bytes added to the buffer.
 */
 phys_size_t
@@ -369,7 +421,12 @@ DMAResource::_AddBounceBuffer(DMABuffer& buffer,
 		generic_addr_t vecBase = vec.base;
 		generic_size_t vecLength = vec.length;
 
-		if (vecBase + vecLength == physicalBounceBuffer) {
+		// Adjacent physical pages can have different owners. Copyback
+		// and rollback classify the entire vector by its first address.
+		if (buffer.UsesBounceBufferAt(vecCount - 1)
+			&& vecBase <= physicalBounceBuffer
+			&& physicalBounceBuffer - vecBase == vecLength
+			&& length <= ~(generic_size_t)0 - vecLength) {
 			vecLength += length;
 			_RestrictBoundaryAndSegmentSize(vecBase, vecLength);
 
@@ -387,8 +444,15 @@ DMAResource::_AddBounceBuffer(DMABuffer& buffer,
 	while (length > 0) {
 		// We need to add another bounce vec
 
-		if (vecCount == fRestrictions.max_segment_count)
-			return fixedLength ? 0 : bounceUsed;
+		if (vecCount == fRestrictions.max_segment_count) {
+			if (!fixedLength)
+				return bounceUsed;
+			// A final partial block may be split by a DMA boundary.
+			// Undo even an extension of the previous vector so the
+			// remaining list describes only the completed prefix.
+			_CutBuffer(buffer, physicalBounceBuffer, bounceLeft, bounceUsed);
+			return 0;
+		}
 
 		generic_addr_t vecLength = length;
 		_RestrictBoundaryAndSegmentSize(physicalBounceBuffer, vecLength);
@@ -410,33 +474,58 @@ status_t
 DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	generic_size_t maxOperationLength)
 {
+	if (request == NULL || operation == NULL || fBlockSize == 0)
+		return B_BAD_VALUE;
 	IOBuffer* buffer = request->Buffer();
-	off_t originalOffset = request->Offset() + request->Length()
-		- request->RemainingBytes();
+	if (buffer == NULL)
+		return B_BAD_VALUE;
+
+	// The enclosing block, including any padding, must fit in off_t.
+	if (request->Offset() < 0 || request->RemainingBytes() > request->Length()
+		|| request->Length() > (uint64_t)INT64_MAX - (uint64_t)request->Offset()) {
+		return B_BAD_VALUE;
+	}
+	const off_t requestEnd = request->Offset() + (off_t)request->Length();
+	if ((uint64_t)requestEnd > ((uint64_t)INT64_MAX & ~((uint64_t)fBlockSize - 1)))
+		return B_BAD_VALUE;
+	off_t originalOffset = requestEnd - (off_t)request->RemainingBytes();
 	off_t offset = originalOffset;
 	generic_size_t partialBegin = offset & (fBlockSize - 1);
 
 	// current iteration state
 	uint32 vecIndex = request->VecIndex();
-	uint32 vecOffset = request->VecOffset();
-	// The partial begin is transferred too, like with maxOperationLength
-	// below; leaving it out would let dmaLength reach the limit before the
-	// data is done.
-	generic_size_t totalLength = min_c(request->RemainingBytes(),
-		fRestrictions.max_transfer_size - partialBegin);
+	generic_size_t vecOffset = request->VecOffset();
 
-	if (maxOperationLength > 0
-		&& maxOperationLength < totalLength + partialBegin) {
-		totalLength = maxOperationLength - partialBegin;
+	// The transfer includes the partial first block. Subtract its prefix
+	// only after checking that the device can transfer a whole block.
+	generic_size_t budget = fRestrictions.max_transfer_size;
+	if (maxOperationLength != 0) {
+		// A short final read still needs one sector. Never relax the
+		// device limit or consume data belonging to the next operation.
+		if (maxOperationLength < fBlockSize
+			&& maxOperationLength >= request->RemainingBytes()) {
+			maxOperationLength = fBlockSize;
+		}
+		budget = min_c(budget, maxOperationLength);
 	}
+	budget &= ~(fBlockSize - 1);
+	if (budget <= partialBegin)
+		return B_BAD_VALUE;
+	generic_size_t totalLength = min_c(request->RemainingBytes(),
+		budget - partialBegin);
+	if (totalLength == 0)
+		return B_BAD_VALUE;
 
 	MutexLocker locker(fLock);
 
-	DMABuffer* dmaBuffer = fDMABuffers.RemoveHead();
+	// fLock covers translation and Prepare(). Borrow both pool entries
+	// until preparation succeeds, so every early return preserves them.
+	DMABuffer* dmaBuffer = fDMABuffers.Head();
 	if (dmaBuffer == NULL)
 		return B_BUSY;
 
 	dmaBuffer->SetVecCount(0);
+	dmaBuffer->SetBounceBuffer(NULL);
 
 	generic_io_vec* vecs = NULL;
 	uint32 segmentCount = 0;
@@ -460,6 +549,10 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			TRACE("  create physical map (for %ld vecs)\n", buffer->VecCount());
 			for (uint32 i = vecIndex; i < buffer->VecCount(); i++) {
 				generic_io_vec& vec = buffer->VecAt(i);
+				if (vecOffset > vec.length || (vec.length != 0
+						&& vec.length - 1 > ~(generic_addr_t)0 - vec.base)) {
+					return B_BAD_VALUE;
+				}
 				generic_addr_t base = vec.base + vecOffset;
 				generic_size_t size = vec.length - vecOffset;
 				vecOffset = 0;
@@ -470,10 +563,15 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 						< fRestrictions.max_segment_count) {
 					physical_entry entry;
 					uint32 count = 1;
-					get_memory_map_etc(request->TeamID(),
+					status_t error = get_memory_map_etc(request->TeamID(),
 						(void*)base, size, &entry, &count);
-					if (count != 1)
-						return B_ERROR;
+					// B_BUFFER_OVERFLOW supplies a valid first segment for
+					// fragmented memory; other errors supply no usable map.
+					if (error != B_OK && error != B_BUFFER_OVERFLOW)
+						return error;
+					if (count != 1 || entry.size == 0 || entry.size > size
+						|| entry.address > ~(phys_addr_t)0 - (entry.size - 1))
+						return B_BAD_VALUE;
 
 					vecs[segmentCount].base = entry.address;
 					vecs[segmentCount].length = entry.size;
@@ -495,6 +593,8 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 		vecOffset = 0;
 	} else {
 		// We do already have physical addresses.
+		if (vecIndex >= buffer->VecCount())
+			return B_BAD_VALUE;
 		vecs = buffer->Vecs();
 		segmentCount = min_c(buffer->VecCount() - vecIndex,
 			fRestrictions.max_segment_count);
@@ -570,24 +670,16 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			continue;
 		}
 
+		if (vec.length - 1 > ~(generic_addr_t)0 - vec.base)
+			return B_BAD_VALUE;
 		generic_addr_t base = vec.base + vecOffset;
-		generic_size_t maxLength = vec.length - vecOffset;
-		if (maxLength > transferLeft)
-			maxLength = transferLeft;
+		// Stop before the boundary and bounce logic can turn an empty
+		// vector into a transfer. Check before subtracting to avoid wrap.
+		if (dmaLength >= budget)
+			break;
+		generic_size_t maxLength = min_c(vec.length - vecOffset, transferLeft);
+		maxLength = min_c(maxLength, budget - dmaLength);
 		generic_size_t length = maxLength;
-
-		// Cut the vec according to transfer size, segment size, and boundary.
-
-		if (dmaLength + length > fRestrictions.max_transfer_size) {
-			length = fRestrictions.max_transfer_size - dmaLength;
-			TRACE("  vec %" B_PRIu32 ": restricting length to %lu due to transfer size "
-				"limit\n", i, length);
-			if (length == 0) {
-				// The transfer is full; a zero length would turn into one
-				// reaching the next boundary below.
-				break;
-			}
-		}
 		_RestrictBoundaryAndSegmentSize(base, length);
 
 		phys_size_t useBounceBufferSize = 0;
@@ -595,7 +687,9 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 		// Check low address: use bounce buffer for range to low address.
 		// Check alignment: if not aligned, use bounce buffer for complete vec.
 		if (base < fRestrictions.low_address) {
-			useBounceBufferSize = fRestrictions.low_address - base;
+			// A gap below the device window can be much larger than
+			// the request. Only bounce the bytes in this vector.
+			useBounceBufferSize = min_c(length, fRestrictions.low_address - base);
 			TRACE("  vec %" B_PRIu32 ": below low address, using bounce buffer: %lu\n", i,
 				useBounceBufferSize);
 		} else if (base & (fRestrictions.alignment - 1)) {
@@ -607,7 +701,7 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 		// Enforce high address restriction
 		if (base > fRestrictions.high_address)
 			useBounceBufferSize = length;
-		else if (base + length > fRestrictions.high_address)
+		else if (length > fRestrictions.high_address - base)
 			length = fRestrictions.high_address - base;
 
 		// Align length as well
@@ -649,7 +743,6 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	// If we're writing partially, we always need to have a block sized bounce
 	// buffer (or else we would overwrite memory to be written on the read in
 	// the first phase).
-	off_t requestEnd = request->Offset() + request->Length();
 	if (request->IsWrite()) {
 		generic_size_t diff = dmaLength & (fBlockSize - 1);
 
@@ -696,8 +789,8 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	// case only).
 	while ((dmaLength & (fBlockSize - 1)) != 0) {
 		TRACE("  dmaLength not block aligned: %lu\n", dmaLength);
-			generic_size_t length
-				= (dmaLength + fBlockSize - 1) & ~(fBlockSize - 1);
+		generic_size_t length
+			= (dmaLength + fBlockSize - 1) & ~(fBlockSize - 1);
 
 		// If total length > max transfer size, segment count > max segment
 		// count, truncate.
@@ -713,14 +806,19 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 				& (max_c(fBlockSize, fRestrictions.alignment) - 1);
 			dmaLength -= toCut;
 			if (dmaLength == 0) {
-				// This can only happen, when we have too many small segments
-				// and hit the max segment count. In this case we just use the
-				// bounce buffer for as much as possible of the total length.
+				// No whole block fits the direct vector list. A short
+				// read can still use one bounce vector for the enclosing
+				// block. Finish() copies only the requested bytes.
 				dmaBuffer->SetVecCount(0);
 				generic_addr_t base = dmaBuffer->PhysicalBounceBufferAddress();
-				dmaLength = min_c(totalLength, fBounceBufferSize)
-					& ~(max_c(fBlockSize, fRestrictions.alignment) - 1);
+				const generic_size_t mask = fBlockSize - 1;
+				// The aligned budget above bounds this sum including padding.
+				generic_size_t padded = (partialBegin + totalLength + mask) & ~mask;
+				dmaLength = min_c(padded, fBounceBufferSize);
 				_RestrictBoundaryAndSegmentSize(base, dmaLength);
+				dmaLength &= ~(fBlockSize - 1);
+				if (dmaLength == 0)
+					return B_BAD_VALUE;
 				dmaBuffer->AddVec(base, dmaLength);
 
 				physicalBounceBuffer = base + dmaLength;
@@ -735,10 +833,16 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			length = _AddBounceBuffer(*dmaBuffer, physicalBounceBuffer,
 				bounceLeft, length, true);
 			if (length == 0)
-				panic("don't do this to me!");
+				return B_BAD_VALUE;
 			dmaLength += length;
 		}
 	}
+
+	// A successful translation must advance the request. In particular,
+	// cutting a short map back to a block must not publish empty I/O.
+	if (dmaLength <= partialBegin || (dmaLength & (fBlockSize - 1)) != 0
+		|| dmaLength > budget)
+		return B_BAD_VALUE;
 
 	operation->SetBuffer(dmaBuffer);
 	operation->SetBlockSize(fBlockSize);
@@ -748,17 +852,24 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	operation->SetPartial(partialBegin != 0,
 		offset + (off_t)dmaLength > requestEnd);
 
-	// If we don't need the bounce buffer, we put it back, otherwise
 	operation->SetUsesBounceBuffer(bounceLeft < fBounceBufferSize);
-	if (operation->UsesBounceBuffer())
-		fBounceBuffers.RemoveHead();
-	else
+	if (!operation->UsesBounceBuffer())
 		dmaBuffer->SetBounceBuffer(NULL);
 
-
 	status_t error = operation->Prepare(request);
-	if (error != B_OK)
+	if (error != B_OK) {
+		// Prepare attaches the child only after all fallible copies.
+		// Clear its borrowed pointers before the scheduler reuses it.
+		operation->SetParent(NULL);
+		operation->SetBuffer(NULL);
+		operation->SetUsesBounceBuffer(false);
+		dmaBuffer->SetBounceBuffer(NULL);
 		return error;
+	}
+
+	fDMABuffers.RemoveHead();
+	if (operation->UsesBounceBuffer())
+		fBounceBuffers.RemoveHead();
 
 	request->Advance(operation->OriginalLength());
 

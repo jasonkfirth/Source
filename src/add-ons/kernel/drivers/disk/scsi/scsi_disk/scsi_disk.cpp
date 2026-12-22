@@ -166,6 +166,8 @@ trim_device(das_driver_info* device, fs_trim_data* trimData)
 	TRACE("trim_device()\n");
 
 	trimData->trimmed_size = 0;
+	if (device->capacity == 0 || device->block_size == 0)
+		return B_DEV_NO_MEDIA;
 
 	scsi_ccb* request = device->scsi->alloc_ccb(device->scsi_device);
 	if (request == NULL)
@@ -417,16 +419,18 @@ das_set_capacity(das_driver_info* info, uint64 capacity, uint32 blockSize, uint3
 	TRACE("das_set_capacity(device = %p, capacity = %" B_PRIu64
 		", blockSize = %" B_PRIu32 ")\n", info, capacity, blockSize);
 
-	info->capacity = capacity;
+	// A live scheduler keeps its original block size. Refuse a medium
+	// we cannot address without replacing it, leaving the drive usable
+	// when a compatible medium is inserted again.
+	if (capacity == 0 || blockSize == 0 || (blockSize & (blockSize - 1)) != 0
+		|| (info->block_size != 0 && info->block_size != blockSize)) {
+		if (capacity != 0)
+			dprintf("scsi_disk: unsupported block size %" B_PRIu32 "\n", blockSize);
+		info->capacity = 0;
+		return;
+	}
 
-	if (info->block_size != blockSize) {
-		if (info->block_size != 0) {
-			dprintf("old %" B_PRId32 ", new %" B_PRId32 "\n", info->block_size,
-				blockSize);
-			panic("updating DMAResource not yet implemented...");
-		}
-
-		// TODO: we need to replace the DMAResource in our IOScheduler
+	if (info->block_size == 0) {
 		status_t status = info->dma_resource->Init(info->node, blockSize, 1024,
 			32);
 		if (status != B_OK)
@@ -447,6 +451,7 @@ das_set_capacity(das_driver_info* info, uint64 capacity, uint32 blockSize, uint3
 
 	info->block_size = blockSize;
 	info->physical_block_size = physicalBlockSize;
+	info->capacity = capacity;
 }
 
 

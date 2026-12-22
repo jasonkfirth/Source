@@ -114,6 +114,9 @@ public:
 									uint32& bounceBuffers);
 
 private:
+								DMAResource(const DMAResource&) = delete;
+			DMAResource&			operator=(const DMAResource&) = delete;
+
 			bool				_NeedsBoundsBuffers() const;
 			void				_RestrictBoundaryAndSegmentSize(
 									generic_addr_t base,
