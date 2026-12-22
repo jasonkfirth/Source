@@ -4,6 +4,7 @@
  * Distributed under the terms of the MIT License.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -1193,6 +1194,19 @@ test_busy_bounce_pool(const TestSuiteContext& context)
 		panic("invalid DMA pool capacity check");
 	}
 
+	// 2^50 bytes per block times 8192 blocks is one past INT64_MAX.
+	// The resource only allocates the bounded bounce pool, not a block.
+	if (sizeof(generic_size_t) >= sizeof(uint64)) {
+		DMAResource oversized;
+		if (oversized.Init(restrictions, static_cast<generic_size_t>(uint64(1) << 50),
+				1, 1) != B_OK) {
+			panic("cannot initialize scheduler budget test");
+		}
+		IOSchedulerSimple scheduler(&oversized);
+		if (scheduler.Init("oversized blocks") != B_BAD_VALUE)
+			panic("accepted an unrepresentable scheduler budget");
+	}
+
 	DMAResource resource;
 	if (resource.Init(restrictions, DMA_TEST_BLOCK_SIZE, 2, 1) != B_OK)
 		panic("cannot initialize DMA pool test");
@@ -1413,6 +1427,48 @@ dma_test_register_child_devices(void *driverCookie)
 
 
 static status_t
+unexpected_io(void*, IOOperation*)
+{
+	panic("rejected request reached the device");
+	return B_ERROR;
+}
+
+
+// Run with the real worker and finisher, before the device is published.
+// Init() asserts nonnegative offsets, but callers can still use SetOffset().
+static void
+test_rejected_requests(IOScheduler& scheduler)
+{
+	scheduler.SetCallback(&unexpected_io, NULL);
+	IORequest empty;
+	if (empty.Init(0, reinterpret_cast<addr_t>(sAreaAddress), 0, false, 0) != B_OK
+		|| scheduler.ScheduleRequest(&empty) != B_OK
+		|| empty.Wait(B_RELATIVE_TIMEOUT, 5000000) != B_OK
+		|| empty.TransferredBytes() != 0 || empty.Owner() != NULL) {
+		panic("empty request did not complete cleanly");
+	}
+
+	const off_t offsets[] = {-1, INT64_MAX, INT64_MAX - 1};
+	for (size_t i = 0; i < B_COUNT_OF(offsets); i++) {
+		IORequest request;
+		if (request.Init(0, reinterpret_cast<addr_t>(sAreaAddress), 1, false, 0) != B_OK)
+			panic("cannot initialize scheduler range test");
+		request.SetOffset(offsets[i]);
+
+		// The last range fits in off_t, but its enclosing sector does
+		// not. DMA rejects it only after the scheduler takes ownership.
+		status_t expected = offsets[i] == INT64_MAX - 1 ? B_OK : B_BAD_VALUE;
+		if (scheduler.ScheduleRequest(&request) != expected
+			|| request.Wait(B_RELATIVE_TIMEOUT, 5000000) != B_BAD_VALUE
+			|| request.TransferredBytes() != 0 || request.Owner() != NULL) {
+			panic("failed request did not complete cleanly");
+		}
+	}
+	dprintf("DMA rejected request completion passed\n");
+}
+
+
+static status_t
 dma_test_init_device(void *driverCookie, void **_deviceCookie)
 {
 	const dma_restrictions restrictions = {
@@ -1451,6 +1507,7 @@ dma_test_init_device(void *driverCookie, void **_deviceCookie)
 		return status;
 	}
 
+	test_rejected_requests(*sIOScheduler);
 	sIOScheduler->SetCallback(&do_io, sIOScheduler);
 	return B_OK;
 }

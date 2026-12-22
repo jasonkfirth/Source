@@ -8,6 +8,7 @@
 #include "IOSchedulerSimple.h"
 
 #include <unistd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,17 +122,6 @@ IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 	fNewRequestCondition.Init(this, "I/O new request");
 	fFinishedOperationCondition.Init(this, "I/O finished operation");
 	fFinishedRequestCondition.Init(this, "I/O finished request");
-
-	if (sRequestOwnerCache == NULL) {
-		// Borrow the SchedulerRoster lock to initialize.
-		IOSchedulerRoster::Default()->Lock();
-		if (sRequestOwnerCache == NULL) {
-			sRequestOwnerCache = create_object_cache("IOSchedulerSimpleRequestOwners",
-				sizeof(RequestOwner), 0);
-			object_cache_set_minimum_reserve(sRequestOwnerCache, smp_get_num_cpus());
-		}
-		IOSchedulerRoster::Default()->Unlock();
-	}
 }
 
 
@@ -164,7 +154,8 @@ IOSchedulerSimple::~IOSchedulerSimple()
 
 	delete[] fOperationArray;
 
-	RequestOwner* owner = fRequestOwners->Clear(true);
+	RequestOwner* owner = fRequestOwners != NULL
+		? fRequestOwners->Clear(true) : NULL;
 	while (owner != NULL) {
 		RequestOwner* next = owner->hash_link;
 		object_cache_free(sRequestOwnerCache, owner, 0);
@@ -186,6 +177,31 @@ IOSchedulerSimple::~IOSchedulerSimple()
 status_t
 IOSchedulerSimple::Init(const char* name)
 {
+	// The scheduling budgets are byte counts stored in off_t. Validate
+	// the largest budget before registering a scheduler or starting its
+	// threads. A wrapped zero budget would never dispatch even one block.
+	const off_t kBlocksPerIteration = 8192;
+	if (fDMAResource != NULL)
+		fBlockSize = fDMAResource->BlockSize();
+	if (fBlockSize == 0)
+		fBlockSize = 512;
+	if (fBlockSize > (uint64_t)INT64_MAX / kBlocksPerIteration)
+		return B_BAD_VALUE;
+
+	// Serialize creation and publication across devices. After successful
+	// initialization this cache is permanent, including during teardown.
+	IOSchedulerRoster::Default()->Lock();
+	if (sRequestOwnerCache == NULL) {
+		sRequestOwnerCache = create_object_cache("IOSchedulerSimpleRequestOwners",
+			sizeof(RequestOwner), 0);
+		if (sRequestOwnerCache != NULL)
+			object_cache_set_minimum_reserve(sRequestOwnerCache, smp_get_num_cpus());
+	}
+	bool cacheReady = sRequestOwnerCache != NULL;
+	IOSchedulerRoster::Default()->Unlock();
+	if (!cacheReady)
+		return B_NO_MEMORY;
+
 	status_t error = IOScheduler::Init(name);
 	if (error != B_OK)
 		return error;
@@ -200,11 +216,8 @@ IOSchedulerSimple::Init(const char* name)
 	}
 
 	fOperationArray = new(std::nothrow) IOOperation*[count];
-
-	if (fDMAResource != NULL)
-		fBlockSize = fDMAResource->BlockSize();
-	if (fBlockSize == 0)
-		fBlockSize = 512;
+	if (fOperationArray == NULL)
+		return B_NO_MEMORY;
 
 	fRequestOwners = new(std::nothrow) RequestOwnerHashTable;
 	if (fRequestOwners == NULL)
@@ -220,10 +233,10 @@ IOSchedulerSimple::Init(const char* name)
 		return B_NO_MEMORY;
 	fallbackOwner->priority = B_LOWEST_ACTIVE_PRIORITY;
 
-	// TODO: Use a device speed dependent bandwidths!
-	fIterationBandwidth = fBlockSize * 8192;
-	fMinOwnerBandwidth = fBlockSize * 1024;
-	fMaxOwnerBandwidth = fBlockSize * 4096;
+	// Keep the existing per-owner shares of the iteration budget.
+	fIterationBandwidth = static_cast<off_t>(fBlockSize) * kBlocksPerIteration;
+	fMinOwnerBandwidth = fIterationBandwidth / 8;
+	fMaxOwnerBandwidth = fIterationBandwidth / 2;
 
 	// start threads
 	char buffer[B_OS_NAME_LENGTH];
@@ -244,8 +257,12 @@ IOSchedulerSimple::Init(const char* name)
 		fID);
 	fRequestNotifierThread = spawn_kernel_thread(&_RequestNotifierThread,
 		buffer, B_NORMAL_PRIORITY + 2, (void *)this);
-	if (fRequestNotifierThread < B_OK)
+	if (fRequestNotifierThread < B_OK) {
+		// The destructor joins every created thread. Let the scheduler
+		// observe fTerminating instead of waiting forever while suspended.
+		resume_thread(fSchedulerThread);
 		return fRequestNotifierThread;
+	}
 
 	resume_thread(fSchedulerThread);
 	resume_thread(fRequestNotifierThread);
@@ -258,6 +275,21 @@ status_t
 IOSchedulerSimple::ScheduleRequest(IORequest* request)
 {
 	TRACE("%p->IOSchedulerSimple::ScheduleRequest(%p)\n", this, request);
+
+	// SetOffset() can change the range after Init(). Reject an invalid
+	// interval before acquiring memory or publishing the request. This
+	// also covers devices that do not translate requests through DMA.
+	if (request->Offset() < 0
+		|| request->Length() > (uint64)INT64_MAX - (uint64)request->Offset()) {
+		request->SetStatusAndNotify(B_BAD_VALUE);
+		return B_BAD_VALUE;
+	}
+
+	// There is no child to notify the finisher for an empty request.
+	if (request->Length() == 0) {
+		request->SetStatusAndNotify(B_OK);
+		return B_OK;
+	}
 
 	IOBuffer* buffer = request->Buffer();
 
@@ -368,7 +400,7 @@ IOSchedulerSimple::_Finisher()
 		bool operationFinished = operation->Finish();
 
 		if (operationFinished) {
-			MutexLocker locker(fLock);
+			MutexLocker schedulerLocker(fLock);
 			_RemoveWriteBlocksForOperation(operation);
 		}
 
@@ -447,6 +479,28 @@ IOSchedulerSimple::_FinisherWorkPending()
 }
 
 
+static void
+prepare_failed_operation(IORequest* request, IOOperation* operation, status_t error)
+{
+	// Preparation has not attached this operation. Complete the remaining
+	// range through the finisher. Other children retain the request until
+	// they finish; synchronous notification here could destroy a live request.
+	operation->SetParent(NULL);
+	operation->SetBuffer(NULL);
+	operation->SetUsesBounceBuffer(false);
+	operation->SetPartial(false, false);
+	operation->SetOriginalRange(request->Offset()
+		+ (off_t)(request->Length() - request->RemainingBytes()),
+		request->RemainingBytes());
+	// With no bounce copy or partial phase, Prepare only attaches the child.
+	status_t status = operation->Prepare(request);
+	ASSERT(status == B_OK);
+	(void)status;
+	request->Advance(operation->OriginalLength());
+	operation->SetStatus(error, 0);
+}
+
+
 bool
 IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 	IOOperationList& operations, int32& operationsPrepared, off_t quantum,
@@ -466,15 +520,18 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 				quantum);
 			if (status != B_OK) {
 				operation->SetParent(NULL);
-				fUnusedOperations.Add(operation);
 
 				// B_BUSY means some resource (DMABuffers or
 				// DMABounceBuffers) was temporarily unavailable. That's OK,
 				// we'll retry later.
-				if (status == B_BUSY)
+				if (status == B_BUSY) {
+					fUnusedOperations.Add(operation);
 					return false;
+				}
 
-				AbortRequest(request, status);
+				prepare_failed_operation(request, operation, status);
+				operations.Add(operation);
+				operationsPrepared++;
 				return true;
 			}
 //dprintf("  prepared operation %p\n", operation);
@@ -501,8 +558,9 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 		status_t status = operation->Prepare(request);
 		if (status != B_OK) {
 			operation->SetParent(NULL);
-			fUnusedOperations.Add(operation);
-			AbortRequest(request, status);
+			prepare_failed_operation(request, operation, status);
+			operations.Add(operation);
+			operationsPrepared++;
 			return true;
 		}
 
@@ -514,9 +572,7 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 			return true;
 		}
 
-		off_t bandwidth = _OperationBandwidth(operation);
-		quantum -= bandwidth;
-		usedBandwidth += bandwidth;
+		usedBandwidth = _OperationBandwidth(operation);
 
 		operations.Add(operation);
 		operationsPrepared++;
@@ -578,21 +634,32 @@ IOSchedulerSimple::_CheckAndBlockWrites(IOOperationList& operations, IOOperation
 			currentWriteBlock = nextWriteBlock;
 		}
 
-		// Add the write blocks
-		if (operation->HasPartialBegin()) {
-			WriteBlock* writeBlock = new WriteBlock();
-			writeBlock->begin = operation->TotalOffset();
-			writeBlock->end = writeBlock->begin + fBlockSize -1;
-			writeBlock->operation = operation;
-			fWriteBlocks.Add(writeBlock);
+		// Reserve both ends before publishing either. A failed allocation
+		// completes this operation without issuing any part of the write.
+		WriteBlock* beginBlock = operation->HasPartialBegin()
+			? new(std::nothrow) WriteBlock() : NULL;
+		WriteBlock* endBlock = operation->HasPartialEnd()
+			? new(std::nothrow) WriteBlock() : NULL;
+		if ((operation->HasPartialBegin() && beginBlock == NULL)
+			|| (operation->HasPartialEnd() && endBlock == NULL)) {
+			delete beginBlock;
+			delete endBlock;
+			operation->SetStatus(B_NO_MEMORY, 0);
+			return true;
 		}
 
-		if (operation->HasPartialEnd()) {
-			WriteBlock* writeBlock = new WriteBlock();
-			writeBlock->begin = operation->TotalOffset() + operation->TotalLength() - fBlockSize;
-			writeBlock->end = writeBlock->begin + fBlockSize -1;
-			writeBlock->operation = operation;
-			fWriteBlocks.Add(writeBlock);
+		if (beginBlock != NULL) {
+			beginBlock->begin = operation->TotalOffset();
+			beginBlock->end = beginBlock->begin + fBlockSize - 1;
+			beginBlock->operation = operation;
+			fWriteBlocks.Add(beginBlock);
+		}
+
+		if (endBlock != NULL) {
+			endBlock->begin = end - fBlockSize + 1;
+			endBlock->end = end;
+			endBlock->operation = operation;
+			fWriteBlocks.Add(endBlock);
 		}
 	}
 
@@ -831,11 +898,18 @@ void
 IOSchedulerSimple::_SortOperations(IOOperationList& operations,
 	off_t& lastOffset)
 {
-// TODO: _Scheduler() could directly add the operations to the array.
-	// move operations to an array and sort it
+	// A failed preparation has no disk range. Leave it on the completion
+	// path without comparing its rejected offset or moving the elevator.
 	int32 count = 0;
-	while (IOOperation* operation = operations.RemoveHead())
-		fOperationArray[count++] = operation;
+	IOOperation* current = operations.Head();
+	while (current != NULL) {
+		IOOperation* next = operations.GetNext(current);
+		if (current->Status() > B_OK) {
+			operations.Remove(current);
+			fOperationArray[count++] = current;
+		}
+		current = next;
+	}
 
 	std::sort(fOperationArray, fOperationArray + count, OperationComparator());
 
@@ -890,9 +964,10 @@ IOSchedulerSimple::_Scheduler()
 		// left; it sits right behind the marker. Only ever compared: the
 		// owner may be gone by the time the lock is held again.
 
-	while (!fTerminating) {
-//dprintf("IOSchedulerSimple::_Scheduler(): next iteration: request owner: %p, quantum: %lld\n", owner, quantum);
+	while (true) {
 		MutexLocker locker(fLock);
+		if (fTerminating)
+			break;
 
 		IOOperationList operations;
 		IOOperationList removedOperations;
@@ -1079,16 +1154,25 @@ IOSchedulerSimple::_Scheduler()
 			IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_OPERATION_STARTED,
 				this, operation->Parent(), operation);
 
-			fIOCallback(fIOCallbackData, operation);
+			if (operation->Status() > B_OK)
+				fIOCallback(fIOCallbackData, operation);
+			else {
+				// Failed preparation still needs normal child accounting,
+				// buffer recycling and deferred request notification.
+				InterruptsSpinLocker finisherLocker(fFinisherLock);
+				fCompletedOperations.Add(operation);
+			}
 
 			_Finisher();
 		}
 
 		// wait for all operations to finish
-		while (!fTerminating) {
+		while (true) {
 			locker.Lock();
 
-			if (fPendingOperations == 0)
+			// Check shutdown under the same lock as waiter registration,
+			// so a destructor notification cannot pass between them.
+			if (fTerminating || fPendingOperations == 0)
 				break;
 
 			// Before waiting first check whether any finisher work has to be

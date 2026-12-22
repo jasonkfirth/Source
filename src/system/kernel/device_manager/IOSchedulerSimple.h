@@ -112,7 +112,7 @@ private:
 			off_t				fIterationBandwidth;
 			off_t				fMinOwnerBandwidth;
 			off_t				fMaxOwnerBandwidth;
-	volatile bool				fTerminating;
+			bool				fTerminating;	// protected by fLock
 };
 
 
